@@ -4,6 +4,8 @@
 #include <QObject>
 #include <QThread>
 #include <QTimer>
+#include <cstdint>
+#include <functional>
 #include <memory>
 
 #include "core/ffmpeg_raii.h"
@@ -20,8 +22,10 @@ class QWidget;
 class IVideoFrameSink;
 class ImageProcessingFrameSink;
 class ImageProcessorPipeline;
+class VisionAnalysisService;
 class VisionPipelineManager;
 class VisionProcessingFrameSink;
+class VisionResultStore;
 
 /**
  * @brief MediaPipeline 管理单路媒体源的播放管线资源
@@ -33,11 +37,31 @@ class MediaPipeline : public QObject {
     Q_OBJECT
 public:
     /**
+     * @brief RuntimeMetricsSnapshot 单路管线运行指标值快照
+     * @details 不暴露媒体源、调度器或输出 sink 的所有权与指针。
+     */
+    struct RuntimeMetricsSnapshot {
+        bool initialized = false;
+        int frameWidth = 0;
+        int frameHeight = 0;
+        AVCodecID videoCodecId = AV_CODEC_ID_NONE;
+        std::uint64_t submittedFrames = 0;
+        std::uint64_t schedulerDroppedFrames = 0;
+        bool schedulerRunning = false;
+        bool imageProcessingEnabled = false;
+        bool visionAnalysisActive = false;
+    };
+
+    /**
      * @brief MediaPipeline 构造函数
      * @param visionPipelineManager 视觉管线管理器指针，nullptr 表示禁用视觉分析
+     * @param visionAnalysisService 异步视觉分析服务指针，nullptr 表示禁用异步分析
+     * @param visionResultStore 视觉结果仓库，与渲染器共享
      * @param parent Qt 父对象
      */
     explicit MediaPipeline(VisionPipelineManager* visionPipelineManager = nullptr,
+                           VisionAnalysisService* visionAnalysisService = nullptr,
+                           std::shared_ptr<VisionResultStore> visionResultStore = {},
                            QObject* parent = nullptr);
 
     /**
@@ -56,6 +80,13 @@ public:
     bool Initialize(std::shared_ptr<IMediaSource> mediaSource,
                     QWidget* rendererContainer,
                     IVideoFrameSink* videoFrameSink = nullptr);
+
+    /**
+     * @brief SetStreamId 设置当前管线所属的逻辑流 ID
+     * @details 用于视觉结果按流归属；必须在 Start 之前调用。
+     * @param streamId 逻辑流 ID
+     */
+    void SetStreamId(int streamId);
 
     /**
      * @brief Shutdown 关闭并释放当前播放管线
@@ -111,6 +142,12 @@ public:
      * @return false 未初始化
      */
     bool IsInitialized() const;
+
+    /**
+     * @brief RuntimeMetrics 获取单路管线运行指标
+     * @return 初始化源信息、累计调度统计和处理链状态的只读值快照
+     */
+    RuntimeMetricsSnapshot RuntimeMetrics() const;
 
     /**
      * @brief SetPlaybackSpeed 设置播放速度
@@ -248,6 +285,26 @@ private:
     void HandleDemuxFinished();
 
     /**
+     * @brief HandleAudioPlaybackDrained 记录音频消费者已排空自然结束数据
+     */
+    void HandleAudioPlaybackDrained();
+
+    /**
+     * @brief HandleVideoPlaybackDrained 记录视频消费者已排空自然结束数据
+     */
+    void HandleVideoPlaybackDrained();
+
+    /**
+     * @brief TryFinalizePlayback 在全部自然结束条件满足后广播播放完成
+     */
+    void TryFinalizePlayback();
+
+    /**
+     * @brief ResetPlaybackCompletionState 重置本轮播放的自然结束汇合状态
+     */
+    void ResetPlaybackCompletionState();
+
+    /**
      * @brief HandleDemuxError 处理解复用运行期错误
      * @param message 错误信息
      */
@@ -280,6 +337,28 @@ private:
      */
     void FlushDecoders();
 
+    /**
+     * @brief ResumeQueues 清除队列的停止、中断和 EOS 状态
+     */
+    void ResumeQueues();
+
+    /**
+     * @brief StartFrameScheduler 在独立线程启动视频帧调度
+     */
+    void StartFrameScheduler();
+
+    /**
+     * @brief StopFrameScheduler 停止视频帧调度线程并等待退出
+     */
+    void StopFrameScheduler();
+
+    /**
+     * @brief InvokeOnFrameScheduler 把操作投递到调度线程
+     * @param operation 待执行操作
+     * @param blocking 是否阻塞等待执行完成
+     */
+    void InvokeOnFrameScheduler(std::function<void()> operation, bool blocking = false);
+
     std::shared_ptr<SyncQueue<AVPacketPtr>> APacket_ = nullptr;	///< 音频包队列
     std::shared_ptr<SyncQueue<AVPacketPtr>> VPacket_ = nullptr;	///< 视频包队列
     std::shared_ptr<SyncQueue<AVFramePtr>> AFrame_ = nullptr;	///< 音频帧队列
@@ -287,6 +366,9 @@ private:
 
     std::shared_ptr<IMediaSource> mediaSource_;	///< 当前媒体源
     std::shared_ptr<SyncManager> syncManager_;	///< 同步时钟管理器
+    int sourceVideoWidth_ = 0;	///< 初始化时复制的源视频宽度
+    int sourceVideoHeight_ = 0;	///< 初始化时复制的源视频高度
+    AVCodecID sourceVideoCodecId_ = AV_CODEC_ID_NONE;	///< 初始化时复制的源视频编码
 
     std::unique_ptr<Demuxer> demuxer_;	///< 解复用器
     std::unique_ptr<Decoder> Adecoder_;	///< 音频解码器
@@ -297,8 +379,12 @@ private:
     IVideoFrameSink* activeVideoFrameSink_ = nullptr;	///< 当前视频帧输出目标
     std::unique_ptr<ImageProcessingFrameSink> imageProcessingFrameSink_;	///< 图像处理帧 sink
     VisionPipelineManager* visionPipelineManager_ = nullptr;	///< 视觉管线管理器，借用不拥有
+    VisionAnalysisService* visionAnalysisService_ = nullptr;	///< 异步视觉分析服务，借用不拥有
+    std::shared_ptr<VisionResultStore> visionResultStore_;	///< 视觉结果仓库
     std::unique_ptr<VisionProcessingFrameSink> visionProcessingFrameSink_;	///< 视觉分析帧 sink
+    int streamId_ = -1;	///< 当前逻辑流 ID
 
+    std::unique_ptr<QThread> frameThread_;	///< 视频帧调度线程
     std::unique_ptr<QThread> demuxerTH_;	///< 解复用线程
     std::unique_ptr<QThread> AdecoderTH_;	///< 音频解码线程
     std::unique_ptr<QThread> VdecoderTH_;	///< 视频解码线程
@@ -306,6 +392,10 @@ private:
 
     std::unique_ptr<QTimer> positionTimer_;	///< 播放位置刷新定时器
     bool playbackFinished_ = false;	///< 当前管线是否已自然播放结束
+    bool demuxEndOfStream_ = false;	///< 解复用器是否已自然读到 EOS
+    bool audioPlaybackDrained_ = true;	///< 音频消费者是否已排空，无码流时恒为 true
+    bool videoPlaybackDrained_ = false;	///< 视频消费者是否已排空
+    bool shuttingDown_ = false;	///< 资源释放期间抑制迟到的自然结束信号
 };
 
 #endif // TINYVIDEOPROCESSOR_MEDIAPIPELINE_H

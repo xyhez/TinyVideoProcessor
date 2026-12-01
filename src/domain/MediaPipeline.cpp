@@ -1,20 +1,30 @@
 #include "MediaPipeline.h"
 #include "tiny_log/Logging.h"
 #include "infrastructure/vision/imageprocessingframesink.h"
+#include "infrastructure/vision/visionanalysisservice.h"
 #include "infrastructure/vision/visionpipelinemanager.h"
 #include "infrastructure/vision/visionprocessingframesink.h"
+#include "infrastructure/vision/visionresultstore.h"
+
+#include <utility>
 
 #include <algorithm>
+#include <QMetaObject>
 #include <QVBoxLayout>
 
 namespace {
-constexpr size_t kPacketQueueMax = 30;	///< 音视频包队列最大缓存数量，限制解复用端超前读取
-constexpr size_t kFrameQueueMax = 30;	///< 音视频帧队列最大缓存数量，限制解码端超前输出
+constexpr size_t kPacketQueueMax = 16;	///< 音视频包队列最大缓存数量，限制解复用端超前读取
+constexpr size_t kFrameQueueMax = 4;	///< 音视频帧队列最大缓存数量，限制解码端超前输出
 }
 
-MediaPipeline::MediaPipeline(VisionPipelineManager* visionPipelineManager, QObject* parent)
+MediaPipeline::MediaPipeline(VisionPipelineManager* visionPipelineManager,
+                             VisionAnalysisService* visionAnalysisService,
+                             std::shared_ptr<VisionResultStore> visionResultStore,
+                             QObject* parent)
     : QObject(parent)
     , visionPipelineManager_(visionPipelineManager)
+    , visionAnalysisService_(visionAnalysisService)
+    , visionResultStore_(std::move(visionResultStore))
 {
 }
 
@@ -27,6 +37,8 @@ bool MediaPipeline::Initialize(std::shared_ptr<IMediaSource> mediaSource,
                                QWidget* rendererContainer,
                                IVideoFrameSink* videoFrameSink)
 {
+    shuttingDown_ = false;
+
     if (!mediaSource) {
         LOG_CRITICAL("MediaPipeline initialize failed: media source is null");
         return false;
@@ -42,6 +54,14 @@ bool MediaPipeline::Initialize(std::shared_ptr<IMediaSource> mediaSource,
     return true;
 }
 
+void MediaPipeline::SetStreamId(int streamId)
+{
+    streamId_ = streamId;
+    if (visionProcessingFrameSink_) {
+        visionProcessingFrameSink_->SetStreamId(streamId);
+    }
+}
+
 void MediaPipeline::Shutdown()
 {
     ReleaseResources();
@@ -54,7 +74,7 @@ void MediaPipeline::Start()
         return;
     }
 
-    if (!demuxer_ || !Vdecoder_ || !videoFrameScheduler_ || !activeVideoFrameSink_ ||
+    if (!demuxer_ || !Vdecoder_ || !videoFrameScheduler_ || !frameThread_ || !activeVideoFrameSink_ ||
         !positionTimer_ || !demuxerTH_ || !VdecoderTH_) {
         LOG_WARN("MediaPipeline start failed: playback pipeline is not initialized");
         emit ErrorOccurred("Playback pipeline is not initialized");
@@ -72,6 +92,10 @@ void MediaPipeline::Start()
     emit PositionChanged(Position());
     emit DurationChanged(Duration());
 
+    if (mediaSource_ && mediaSource_->IsRealtime()) {
+        mediaSource_->ClearInterrupt();
+    }
+
     demuxerTH_->start();
     VdecoderTH_->start();
     if (hasAudio) {
@@ -85,7 +109,7 @@ void MediaPipeline::Start()
         Adecoder_->Start();
         audioplay_->Start();
     }
-    videoFrameScheduler_->Start();
+    StartFrameScheduler();
 }
 
 void MediaPipeline::Pause()
@@ -98,14 +122,21 @@ void MediaPipeline::Pause()
 
     emit PositionChanged(Position());
     demuxer_->Pause();
+    if (mediaSource_ && mediaSource_->IsRealtime()) {
+        mediaSource_->RequestInterrupt();
+    }
+    if (audioplay_) {
+        audioplay_->Pause();
+    }
     if (Adecoder_) {
         Adecoder_->Pause();
     }
     Vdecoder_->Pause();
-    if (audioplay_) {
-        audioplay_->Pause();
-    }
-    videoFrameScheduler_->Pause();
+    InvokeOnFrameScheduler([this]() {
+        if (videoFrameScheduler_) {
+            videoFrameScheduler_->Pause();
+        }
+    }, true);
     positionTimer_->stop();
 }
 
@@ -118,10 +149,12 @@ void MediaPipeline::Stop()
     if (playbackFinished_) {
         emit PositionChanged(0.0);
         positionTimer_->stop();
-        if (videoFrameScheduler_) {
-            videoFrameScheduler_->Stop();
-            videoFrameScheduler_->ClearOutputFrame();
-        }
+        InvokeOnFrameScheduler([this]() {
+            if (videoFrameScheduler_) {
+                videoFrameScheduler_->Stop();
+                videoFrameScheduler_->ClearOutputFrame();
+            }
+        }, true);
         if (audioplay_) {
             audioplay_->Pause();
         }
@@ -194,9 +227,11 @@ bool MediaPipeline::SeekTo(double seconds)
         return false;
     }
 
-    if (videoFrameScheduler_) {
-        videoFrameScheduler_->ClearOutputFrame();
-    }
+    InvokeOnFrameScheduler([this]() {
+        if (videoFrameScheduler_) {
+            videoFrameScheduler_->ClearOutputFrame();
+        }
+    }, true);
 
     ClearQueues();
 
@@ -210,6 +245,8 @@ bool MediaPipeline::SeekTo(double seconds)
     FlushDecoders();
     Vdecoder_->SetDiscardBefore(targetSeconds);
     ClearQueues();
+    ResumeQueues();
+    ResetPlaybackCompletionState();
     syncManager_->SeekTo(targetSeconds * 1000.0);
 
     emit PositionChanged(Position());
@@ -252,6 +289,32 @@ bool MediaPipeline::IsInitialized() const
 {
     return demuxer_ && Vdecoder_ && videoFrameScheduler_ && activeVideoFrameSink_ &&
            positionTimer_ && demuxerTH_ && VdecoderTH_;
+}
+
+MediaPipeline::RuntimeMetricsSnapshot MediaPipeline::RuntimeMetrics() const
+{
+    RuntimeMetricsSnapshot snapshot;
+    snapshot.initialized = IsInitialized();
+    snapshot.frameWidth = sourceVideoWidth_;
+    snapshot.frameHeight = sourceVideoHeight_;
+    snapshot.videoCodecId = sourceVideoCodecId_;
+    snapshot.imageProcessingEnabled = IsImageProcessingEnabled();
+    snapshot.visionAnalysisActive = IsVisionActive();
+
+    if (!videoFrameScheduler_) {
+        return snapshot;
+    }
+
+    const VideoFrameScheduler::RuntimeMetricsSnapshot schedulerMetrics =
+        videoFrameScheduler_->RuntimeMetrics();
+    snapshot.submittedFrames = schedulerMetrics.submittedFrames;
+    snapshot.schedulerDroppedFrames = schedulerMetrics.schedulerDroppedFrames;
+    snapshot.schedulerRunning = schedulerMetrics.running;
+    if (schedulerMetrics.frameWidth > 0 && schedulerMetrics.frameHeight > 0) {
+        snapshot.frameWidth = schedulerMetrics.frameWidth;
+        snapshot.frameHeight = schedulerMetrics.frameHeight;
+    }
+    return snapshot;
 }
 
 void MediaPipeline::SetPlaybackSpeed(double speed)
@@ -350,6 +413,11 @@ bool MediaPipeline::CreatePipelineResources(std::shared_ptr<IMediaSource> mediaS
     demuxer_ = std::make_unique<Demuxer>(mediaSource_, APacket_, VPacket_, AFrame_, VFrame_);
 
     const Fileinfo& sourceInfo = mediaSource_->GetSourceInfo();
+    sourceVideoWidth_ = std::max(0, sourceInfo.width_);
+    sourceVideoHeight_ = std::max(0, sourceInfo.height_);
+    sourceVideoCodecId_ = sourceInfo.videoCodecId_ != AV_CODEC_ID_NONE
+        ? sourceInfo.videoCodecId_
+        : sourceInfo.CodecId_;
     const bool hasAudio = sourceInfo.hasAudio_;
     if (hasAudio) {
         APacket_ = std::make_shared<SyncQueue<AVPacketPtr>>(kPacketQueueMax);
@@ -366,6 +434,11 @@ bool MediaPipeline::CreatePipelineResources(std::shared_ptr<IMediaSource> mediaS
     syncManager_ = std::make_shared<SyncManager>();
     syncManager_->SetSyncType(hasAudio ? SYNCTYPE::AUDIO : SYNCTYPE::VIDEO);
     videoFrameScheduler_ = std::make_unique<VideoFrameScheduler>();
+    frameThread_ = std::make_unique<QThread>();
+    frameThread_->setObjectName("VideoFrameScheduler");
+    videoFrameScheduler_->moveToThread(frameThread_.get());
+    connect(frameThread_.get(), &QThread::started,
+            videoFrameScheduler_.get(), &VideoFrameScheduler::Start);
     positionTimer_ = std::make_unique<QTimer>();
     positionTimer_->setInterval(200);
 
@@ -376,17 +449,24 @@ bool MediaPipeline::CreatePipelineResources(std::shared_ptr<IMediaSource> mediaS
         audioplayTH_ = std::make_unique<QThread>();
     }
 
-    demuxer_->moveToThread(demuxerTH_.get());
     if (hasAudio) {
-        Adecoder_->InitDecoder(APacket_, AFrame_, demuxer_->ReAcoderPar(), demuxer_->ReAtimebase());
-        Adecoder_->moveToThread(AdecoderTH_.get());
+        const int audioDecoderInit =
+            Adecoder_->InitDecoder(APacket_, AFrame_, demuxer_->ReAcoderPar(), demuxer_->ReAtimebase());
+        if (audioDecoderInit != 0) {
+            LOG_CRITICAL("MediaPipeline create resources failed: audio decoder initialization failed");
+            return false;
+        }
     }
-    Vdecoder_->InitDecoder(VPacket_, VFrame_, demuxer_->ReVcoderPar(), demuxer_->ReVtimebase());
-    Vdecoder_->moveToThread(VdecoderTH_.get());
+
+    const int videoDecoderInit =
+        Vdecoder_->InitDecoder(VPacket_, VFrame_, demuxer_->ReVcoderPar(), demuxer_->ReVtimebase());
+    if (videoDecoderInit != 0) {
+        LOG_CRITICAL("MediaPipeline create resources failed: video decoder initialization failed");
+        return false;
+    }
 
     if (hasAudio) {
         audioplay_->InitAudioPlay(demuxer_->ReAcoderPar(), AFrame_, syncManager_, sourceInfo.A_timeBase);
-        audioplay_->moveToThread(audioplayTH_.get());
     }
     const bool useDefaultVisibleRenderer = videoFrameSink == nullptr;
     if (useDefaultVisibleRenderer) {
@@ -405,19 +485,31 @@ bool MediaPipeline::CreatePipelineResources(std::shared_ptr<IMediaSource> mediaS
         return false;
     }
 
-    // 视觉分析 sink 插入到最下游 sink 之前
+    // 显示处理链：图像处理先于渲染器；视觉分析作为旁路 tap，不阻塞显示。
+    imageProcessingFrameSink_ = std::make_unique<ImageProcessingFrameSink>();
+    imageProcessingFrameSink_->SetDownstreamSink(downstreamSink);
+    downstreamSink = imageProcessingFrameSink_.get();
+
     if (visionPipelineManager_) {
         visionProcessingFrameSink_ = std::make_unique<VisionProcessingFrameSink>(
-            visionPipelineManager_, downstreamSink);
+            visionPipelineManager_, visionAnalysisService_, visionResultStore_, downstreamSink);
+        visionProcessingFrameSink_->SetStreamId(streamId_);
         downstreamSink = visionProcessingFrameSink_.get();
     }
 
-    imageProcessingFrameSink_ = std::make_unique<ImageProcessingFrameSink>();
-    imageProcessingFrameSink_->SetDownstreamSink(downstreamSink);
-    activeVideoFrameSink_ = imageProcessingFrameSink_.get();
+    activeVideoFrameSink_ = downstreamSink;
 
     videoFrameScheduler_->Initialize(VFrame_, syncManager_, sourceInfo.FrameRate, sourceInfo.V_timeBase);
     videoFrameScheduler_->SetFrameSink(activeVideoFrameSink_);
+
+    demuxer_->moveToThread(demuxerTH_.get());
+    Vdecoder_->moveToThread(VdecoderTH_.get());
+    if (hasAudio) {
+        Adecoder_->moveToThread(AdecoderTH_.get());
+        audioplay_->moveToThread(audioplayTH_.get());
+    }
+
+    ResetPlaybackCompletionState();
 
     return true;
 }
@@ -441,10 +533,40 @@ void MediaPipeline::CreateConnects()
     }
 
     connect(demuxer_.get(), &Demuxer::DemuxFinished,
+            demuxerTH_.get(), &QThread::quit, Qt::DirectConnection);
+    connect(demuxer_.get(), &Demuxer::DemuxErrorOccurred,
+            demuxerTH_.get(), &QThread::quit, Qt::DirectConnection);
+    connect(Vdecoder_.get(), &Decoder::DecoderFinished,
+            VdecoderTH_.get(), &QThread::quit, Qt::DirectConnection);
+    connect(Vdecoder_.get(), &Decoder::DecoderErrorOccurred,
+            VdecoderTH_.get(), &QThread::quit, Qt::DirectConnection);
+    if (Adecoder_ && AdecoderTH_) {
+        connect(Adecoder_.get(), &Decoder::DecoderFinished,
+                AdecoderTH_.get(), &QThread::quit, Qt::DirectConnection);
+        connect(Adecoder_.get(), &Decoder::DecoderErrorOccurred,
+                AdecoderTH_.get(), &QThread::quit, Qt::DirectConnection);
+    }
+    if (audioplay_ && audioplayTH_) {
+        connect(audioplay_.get(), &AudioPlayer::AudioPlaybackDrained,
+                audioplayTH_.get(), &QThread::quit, Qt::DirectConnection);
+        connect(audioplay_.get(), &AudioPlayer::AudioPlaybackError,
+                audioplayTH_.get(), &QThread::quit, Qt::DirectConnection);
+    }
+
+    connect(demuxer_.get(), &Demuxer::DemuxFinished,
             this, &MediaPipeline::HandleDemuxFinished);
 
     connect(demuxer_.get(), &Demuxer::DemuxErrorOccurred,
             this, &MediaPipeline::HandleDemuxError);
+    connect(Vdecoder_.get(), &Decoder::DecoderErrorOccurred,
+            this, &MediaPipeline::HandleDemuxError);
+    if (Adecoder_) {
+        connect(Adecoder_.get(), &Decoder::DecoderErrorOccurred,
+                this, &MediaPipeline::HandleDemuxError);
+    }
+
+    connect(videoFrameScheduler_.get(), &VideoFrameScheduler::VideoPlaybackDrained,
+            this, &MediaPipeline::HandleVideoPlaybackDrained);
 
     connect(positionTimer_.get(), &QTimer::timeout, this, [this]() {
         emit PositionChanged(Position());
@@ -458,11 +580,17 @@ void MediaPipeline::CreateConnects()
         connect(audioplay_.get(), &AudioPlayer::MuteChanged, this, [this](bool muted) {
             emit MuteChanged(muted);
         });
+
+        connect(audioplay_.get(), &AudioPlayer::AudioPlaybackDrained,
+                this, &MediaPipeline::HandleAudioPlaybackDrained);
+        connect(audioplay_.get(), &AudioPlayer::AudioPlaybackError,
+                this, &MediaPipeline::HandleDemuxError);
     }
 }
 
 void MediaPipeline::ReleaseResources()
 {
+    shuttingDown_ = true;
     LOG_DEBUG("MediaPipeline release resources begin");
 
     if (positionTimer_) {
@@ -499,9 +627,7 @@ void MediaPipeline::ReleaseResources()
     }
     if (videoFrameScheduler_) {
         LOG_DEBUG("MediaPipeline release: stop video frame scheduler");
-        videoFrameScheduler_->Stop();
-        videoFrameScheduler_->ClearOutputFrame();
-        videoFrameScheduler_->SetFrameSink(nullptr);
+        StopFrameScheduler();
     }
     if (imageProcessingFrameSink_) {
         imageProcessingFrameSink_->SetDownstreamSink(nullptr);
@@ -552,42 +678,101 @@ void MediaPipeline::ReleaseResources()
         mediaSource_->Close();
     }
     mediaSource_.reset();
+    sourceVideoWidth_ = 0;
+    sourceVideoHeight_ = 0;
+    sourceVideoCodecId_ = AV_CODEC_ID_NONE;
     positionTimer_.reset();
     LOG_DEBUG("MediaPipeline release resources finished");
 }
 
 void MediaPipeline::HandleDemuxFinished()
 {
-    playbackFinished_ = true;
+    if (shuttingDown_ || !VPacket_ || !VPacket_->IsEndOfStream()) {
+        return;
+    }
+    if (APacket_ && !APacket_->IsEndOfStream()) {
+        return;
+    }
 
-    if (APacket_) {
-        APacket_->RequestStop();
+    demuxEndOfStream_ = true;
+    TryFinalizePlayback();
+}
+
+void MediaPipeline::HandleAudioPlaybackDrained()
+{
+    if (shuttingDown_ || !AFrame_ || !AFrame_->IsEndOfStream() || !AFrame_->Empty()) {
+        return;
     }
-    if (VPacket_) {
-        VPacket_->RequestStop();
+
+    audioPlaybackDrained_ = true;
+
+    // 音频主时钟停止后，剩余视频帧改由视频时钟按既有 cadence 收尾，
+    // 避免最后几帧永远等待一个不再前进的音频时钟。
+    if (syncManager_) {
+        syncManager_->SetSyncType(SYNCTYPE::VIDEO);
     }
-    if (AFrame_) {
-        AFrame_->RequestStop();
+
+    TryFinalizePlayback();
+}
+
+void MediaPipeline::HandleVideoPlaybackDrained()
+{
+    if (shuttingDown_ || !VFrame_ || !VFrame_->IsEndOfStream() || !VFrame_->Empty()) {
+        return;
     }
-    if (VFrame_) {
-        VFrame_->RequestStop();
+
+    videoPlaybackDrained_ = true;
+    TryFinalizePlayback();
+}
+
+void MediaPipeline::TryFinalizePlayback()
+{
+    const bool audioRequired = Adecoder_ != nullptr;
+    if (shuttingDown_ || playbackFinished_ || !demuxEndOfStream_ ||
+        !videoPlaybackDrained_ || (audioRequired && !audioPlaybackDrained_)) {
+        return;
     }
+
+    playbackFinished_ = true;
     if (positionTimer_) {
         positionTimer_->stop();
     }
     if (audioplay_) {
         audioplay_->Pause();
     }
-    if (videoFrameScheduler_) {
-        videoFrameScheduler_->Stop();
-    }
+    InvokeOnFrameScheduler([this]() {
+        if (videoFrameScheduler_) {
+            videoFrameScheduler_->Stop();
+        }
+    }, true);
 
     emit PositionChanged(Duration());
     emit PlaybackFinished();
 }
 
+void MediaPipeline::ResetPlaybackCompletionState()
+{
+    playbackFinished_ = false;
+    demuxEndOfStream_ = false;
+    audioPlaybackDrained_ = Adecoder_ == nullptr;
+    videoPlaybackDrained_ = false;
+    if (syncManager_) {
+        syncManager_->SetSyncType(Adecoder_ ? SYNCTYPE::AUDIO : SYNCTYPE::VIDEO);
+    }
+}
+
 void MediaPipeline::HandleDemuxError(const QString& message)
 {
+    if (shuttingDown_) {
+        return;
+    }
+
+    ResetPlaybackCompletionState();
+
+    if (mediaSource_ && mediaSource_->IsRealtime()) {
+        mediaSource_->RequestInterrupt();
+    }
+
     if (demuxer_) {
         demuxer_->Stop();
     }
@@ -616,10 +801,12 @@ void MediaPipeline::HandleDemuxError(const QString& message)
     if (audioplay_) {
         audioplay_->Pause();
     }
-    if (videoFrameScheduler_) {
-        videoFrameScheduler_->Pause();
-        videoFrameScheduler_->ClearOutputFrame();
-    }
+    InvokeOnFrameScheduler([this]() {
+        if (videoFrameScheduler_) {
+            videoFrameScheduler_->Pause();
+            videoFrameScheduler_->ClearOutputFrame();
+        }
+    }, true);
 
     emit ErrorOccurred(message.isEmpty() ? QString("Demuxer runtime error") : message);
 }
@@ -630,7 +817,11 @@ bool MediaPipeline::SuspendPipelineAndWait()
 
     if (videoFrameScheduler_) {
         LOG_DEBUG("MediaPipeline suspend: pause video frame scheduler");
-        videoFrameScheduler_->Pause();
+        InvokeOnFrameScheduler([this]() {
+            if (videoFrameScheduler_) {
+                videoFrameScheduler_->Pause();
+            }
+        }, true);
     }
     if (audioplay_) {
         LOG_DEBUG("MediaPipeline suspend: pause audio player");
@@ -660,12 +851,12 @@ bool MediaPipeline::SuspendPipelineAndWait()
 
 void MediaPipeline::ResetPipelineToStart()
 {
-    playbackFinished_ = false;
-
-    if (videoFrameScheduler_) {
-        videoFrameScheduler_->Stop();
-        videoFrameScheduler_->ClearOutputFrame();
-    }
+    InvokeOnFrameScheduler([this]() {
+        if (videoFrameScheduler_) {
+            videoFrameScheduler_->Stop();
+            videoFrameScheduler_->ClearOutputFrame();
+        }
+    }, true);
     if (audioplay_) {
         audioplay_->Pause();
     }
@@ -674,17 +865,19 @@ void MediaPipeline::ResetPipelineToStart()
     demuxer_->SeekTo(0.0);
     FlushDecoders();
     ClearQueues();
+    ResumeQueues();
+    ResetPlaybackCompletionState();
     syncManager_->SeekTo(0.0);
 }
 
 void MediaPipeline::ResetRealtimePipelineStop()
 {
-    playbackFinished_ = false;
-
-    if (videoFrameScheduler_) {
-        videoFrameScheduler_->Stop();
-        videoFrameScheduler_->ClearOutputFrame();
-    }
+    InvokeOnFrameScheduler([this]() {
+        if (videoFrameScheduler_) {
+            videoFrameScheduler_->Stop();
+            videoFrameScheduler_->ClearOutputFrame();
+        }
+    }, true);
     if (audioplay_) {
         audioplay_->Pause();
     }
@@ -692,6 +885,8 @@ void MediaPipeline::ResetRealtimePipelineStop()
     ClearQueues();
     FlushDecoders();
     ClearQueues();
+    ResumeQueues();
+    ResetPlaybackCompletionState();
     syncManager_->SeekTo(0.0);
 }
 
@@ -713,4 +908,79 @@ void MediaPipeline::FlushDecoders()
         Vdecoder_->ClearDiscardBefore();
         Vdecoder_->Flush();
     }
+}
+
+void MediaPipeline::ResumeQueues()
+{
+    if (APacket_) { APacket_->Resume(); }
+    if (VPacket_) { VPacket_->Resume(); }
+    if (AFrame_)  { AFrame_->Resume();  }
+    if (VFrame_)  { VFrame_->Resume();  }
+}
+
+void MediaPipeline::StartFrameScheduler()
+{
+    if (!frameThread_ || !videoFrameScheduler_) {
+        return;
+    }
+
+    if (frameThread_->isRunning()) {
+        QMetaObject::invokeMethod(videoFrameScheduler_.get(), [this]() {
+            if (videoFrameScheduler_) {
+                videoFrameScheduler_->Start();
+            }
+        }, Qt::QueuedConnection);
+    } else {
+        frameThread_->start();
+    }
+}
+
+void MediaPipeline::StopFrameScheduler()
+{
+    if (!videoFrameScheduler_) {
+        return;
+    }
+
+    const bool threadRunning = frameThread_ && frameThread_->isRunning();
+    if (threadRunning && QThread::currentThread() != frameThread_.get()) {
+        QMetaObject::invokeMethod(videoFrameScheduler_.get(), [this]() {
+            if (!videoFrameScheduler_) {
+                return;
+            }
+            videoFrameScheduler_->Stop();
+            videoFrameScheduler_->ClearOutputFrame();
+            videoFrameScheduler_->SetFrameSink(nullptr);
+        }, Qt::BlockingQueuedConnection);
+
+        frameThread_->quit();
+        frameThread_->wait();
+    } else {
+        videoFrameScheduler_->Stop();
+        videoFrameScheduler_->ClearOutputFrame();
+        videoFrameScheduler_->SetFrameSink(nullptr);
+    }
+
+    if (frameThread_ && QThread::currentThread() != frameThread_.get()) {
+        frameThread_->quit();
+        frameThread_->wait();
+        frameThread_.reset();
+    }
+}
+
+void MediaPipeline::InvokeOnFrameScheduler(std::function<void()> operation, bool blocking)
+{
+    if (!operation) {
+        return;
+    }
+
+    if (!videoFrameScheduler_ || !frameThread_
+        || !frameThread_->isRunning()
+        || QThread::currentThread() == frameThread_.get()) {
+        operation();
+        return;
+    }
+
+    QMetaObject::invokeMethod(videoFrameScheduler_.get(),
+                              std::move(operation),
+                              blocking ? Qt::BlockingQueuedConnection : Qt::QueuedConnection);
 }
